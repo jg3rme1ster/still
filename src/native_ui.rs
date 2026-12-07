@@ -2182,10 +2182,26 @@ impl RadioApp {
                     .min_w(px(140.))
                     .child(icon(arrow, p.accent).size(px(17.)))
             })
+            // Its label changes with the update state; the shared minimum
+            // keeps the button the same size for every one of them.
+            .when(matches!(action, Action::Update), |button| {
+                button.min_w(px(150.))
+            })
             .when(enabled, |button| {
+                // GPUI 0.2.2 replaces an element's whole text style with the
+                // one of a state style instead of merging the two. A focus
+                // style that sets the text colour therefore repeats size and
+                // weight; without them the label grew as soon as a click gave
+                // the button the focus.
                 button
                     .hover(move |style| style.bg(rgb(p.soft)))
-                    .focus(move |style| style.bg(rgb(p.line)).text_color(rgb(p.text)))
+                    .focus(move |style| {
+                        style
+                            .bg(rgb(p.line))
+                            .text_color(rgb(p.text))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                    })
             })
             .child(label);
         self.clickable(surface, action, enabled, cx)
@@ -2319,6 +2335,9 @@ impl RadioApp {
             (Page::Settings, "settings", "Settings"),
         ] {
             let active = self.page == page;
+            // The focus style repeats the label size: it replaces the tab's
+            // text style as a whole, see `button_state`.
+            let label_size = px(if bottom { 10. } else { 12. });
             let surface = div()
                 .id(SharedString::from(format!("nav-{page:?}")))
                 .flex()
@@ -2328,20 +2347,23 @@ impl RadioApp {
                 .rounded_lg()
                 .bg(rgb(if active { p.soft } else { p.panel }))
                 .text_color(rgb(if active { p.accent } else { p.muted }))
+                .text_size(label_size)
                 .hover(move |style| style.bg(rgb(if active { p.soft } else { p.raised })))
-                .focus(move |style| style.bg(rgb(p.line)).text_color(rgb(p.text)));
+                .focus(move |style| {
+                    style
+                        .bg(rgb(p.line))
+                        .text_color(rgb(p.text))
+                        .text_size(label_size)
+                });
             let mut button = self.clickable(surface, Action::Page(page), true, cx);
-            button = if bottom {
-                button
+            if bottom {
+                button = button
                     .flex_1()
                     .min_w_0()
                     .flex_col()
                     .justify_center()
-                    .py_1()
-                    .text_size(px(10.))
-            } else {
-                button.text_size(px(12.))
-            };
+                    .py_1();
+            }
             nav = nav.child(
                 button
                     .child(icon(name, if active { p.accent } else { p.muted }))
@@ -4116,17 +4138,29 @@ impl RadioApp {
         let p = self.palette;
         let yn = |v| if v { "On" } else { "Off" };
         let version = format!("still. {}", env!("CARGO_PKG_VERSION"));
-        let (update_label, update_button) = match &self.updates.status {
-            UpdateStatus::Idle => (version, Some("Check for updates")),
-            UpdateStatus::Checking => (format!("{version} · Checking…"), None),
-            UpdateStatus::Current => (format!("{version} · Up to date"), Some("Check for updates")),
+        // The button stays in place in every state and is only disabled while
+        // a check or download runs. Removing it changed the row's height and
+        // moved everything below it.
+        let (update_label, update_button, update_enabled) = match &self.updates.status {
+            UpdateStatus::Idle => (version, "Check for updates", true),
+            UpdateStatus::Checking => (
+                format!("{version} · Checking…"),
+                "Check for updates",
+                false,
+            ),
+            UpdateStatus::Current => (
+                format!("{version} · Up to date"),
+                "Check for updates",
+                true,
+            ),
             UpdateStatus::Available(pkg) => (
                 format!("Update to {}", pkg.version),
-                Some("Install & restart"),
+                "Install & restart",
+                true,
             ),
-            UpdateStatus::Downloading => ("Preparing update…".into(), None),
-            UpdateStatus::Ready(_) => ("Update ready".into(), Some("Restart")),
-            UpdateStatus::Failed(_) => (version, Some("Check again")),
+            UpdateStatus::Downloading => ("Preparing update…".into(), "Install & restart", false),
+            UpdateStatus::Ready(_) => ("Update ready".into(), "Restart", true),
+            UpdateStatus::Failed(_) => (version, "Check again", true),
         };
         div()
             .id("settings-scroll")
@@ -4260,9 +4294,13 @@ impl RadioApp {
                             .text_size(px(13.))
                             .child(update_label),
                     )
-                    .when_some(update_button, |row, label| {
-                        row.child(self.button(label, Action::Update, false, cx))
-                    }),
+                    .child(self.button_state(
+                        update_button,
+                        Action::Update,
+                        false,
+                        update_enabled,
+                        cx,
+                    )),
             )
             .child(self.setting_row(
                 "GPL-3.0-only · No warranty",

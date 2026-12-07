@@ -1,15 +1,15 @@
-# still. 0.0.16 for Windows x64
+# still. 0.0.17 for Windows x64
 
 Copyright © 2026 jg3rme1ster and contributors. This program is free software. You may modify and redistribute it under the GNU General Public License version 3 only. It comes without warranty, including without any implied warranty of merchantability or fitness for a particular purpose. See LICENSE for the full terms.
 
 ## Obtain the sources
 
-Download the Windows x64 player and extract it to a writable folder. [release.zip](https://github.com/jg3rme1ster/still/releases/download/v0.0.16/release.zip)
+Download the Windows x64 player and extract it to a writable folder. [release.zip](https://github.com/jg3rme1ster/still/releases/download/v0.0.17/release.zip)
 
-* [Player source code and build files](https://github.com/jg3rme1ster/still/archive/refs/tags/v0.0.16.zip) include the [build instructions](https://github.com/jg3rme1ster/still/blob/v0.0.16/README.md#build-and-test) and [Cargo.lock](https://github.com/jg3rme1ster/still/blob/v0.0.16/Cargo.lock).
+* [Player source code and build files](https://github.com/jg3rme1ster/still/archive/refs/tags/v0.0.17.zip) include the [build instructions](https://github.com/jg3rme1ster/still/blob/v0.0.17/README.md#build-and-test) and [Cargo.lock](https://github.com/jg3rme1ster/still/blob/v0.0.17/Cargo.lock).
 * **Rust dependencies** — Extract the player source, open the folder containing Cargo.toml and run `cargo fetch --locked`. Cargo downloads the pinned crates and verifies their checksums. Run `cargo vendor --locked` to unpack them into a local source tree. Individual source archives are available from `https://static.crates.io/crates/{name}/{name}-{version}.crate` using the name and version in Cargo.lock.
 * **Runtime source downloads** — [mpv](https://codeload.github.com/mpv-player/mpv/tar.gz/bcde6b93cc), [FFmpeg](https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/cd4e96eb3), [Windows build scripts and patches](https://codeload.github.com/shinchiro/mpv-winbuild-cmake/tar.gz/bda10a2816ce9908d419b3f4b564227330457e76), [yt-dlp](https://codeload.github.com/yt-dlp/yt-dlp/tar.gz/2026.10.26) and [Deno](https://codeload.github.com/denoland/deno/tar.gz/v2.9.8).
-* [License texts and notices](https://raw.githubusercontent.com/jg3rme1ster/still/v0.0.16/third-party-notices.zip) are also available offline under **Settings → Export licenses**.
+* [License texts and notices](https://raw.githubusercontent.com/jg3rme1ster/still/v0.0.17/third-party-notices.zip) are also available offline under **Settings → Export licenses**.
 
 ## Additional crate notices
 

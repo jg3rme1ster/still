@@ -1,6 +1,6 @@
 [package]
 name = "still-radio"
-version = "0.0.16"
+version = "0.0.17"
 repository = "https://github.com/jg3rme1ster/still"
 description = "A personal YouTube radio player with channels, live stations and custom playlists"
 edition = "2024"
