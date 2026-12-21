@@ -22,6 +22,8 @@ pub(super) enum Work {
     Position(String, f64),
     SaveKey(String),
     ClearKey,
+    ImportSession,
+    ForgetSession,
     Import,
     Export(Option<String>),
     ExportLicenses,
@@ -38,6 +40,7 @@ pub(super) enum WorkResult {
     Error(String),
     /// The API key passed validation; only then may the UI clear its field.
     KeySaved(Library),
+    Session(Result<Option<bool>>),
     Done,
     Flushed(std::result::Result<(), String>),
 }
@@ -121,6 +124,18 @@ pub(super) fn worker(state: AppState) -> (mpsc::Sender<Work>, mpsc::Receiver<Wor
                     state.clear_api_key()?;
                     Ok(WorkResult::Library(state.library()?))
                 }
+                Work::ImportSession => {
+                    let result = rfd::FileDialog::new()
+                        .set_title("Select your YouTube-only cookies.txt")
+                        .add_filter("Netscape cookies", &["txt"])
+                        .pick_file()
+                        .map(|path| crate::session::import(&state.directory, &path).map(|_| true))
+                        .transpose();
+                    Ok(WorkResult::Session(result))
+                }
+                Work::ForgetSession => Ok(WorkResult::Session(
+                    crate::session::forget(&state.directory).map(|_| Some(false)),
+                )),
                 Work::Restore(id) => {
                     let mut library = state.mutate(Mutation::RestoreVideo {
                         video_id: id.clone(),

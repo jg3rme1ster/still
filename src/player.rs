@@ -78,7 +78,7 @@ impl AccessProblem {
     }
     fn message(self) -> &'static str {
         match self {
-            Self::Verification => "YouTube requires verification. Use the share button to open this track on YouTube.",
+            Self::Verification => "YouTube requires verification. Check your session in Settings or open this track on YouTube.",
             Self::RateLimit => "YouTube is limiting playback requests. Wait a few minutes, then press Play to retry.",
             Self::Unavailable => "This video is no longer available on YouTube.",
         }
@@ -116,7 +116,7 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct NativePlayer(Arc<Inner>);
 impl NativePlayer {
-    pub fn new(video_hwnd: isize) -> Result<Self> {
+    pub fn new(video_hwnd: isize, directory: std::path::PathBuf) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let snapshot = Arc::new(Mutex::new(PlaybackSnapshot {
@@ -129,7 +129,7 @@ impl NativePlayer {
             .spawn(move || match Mpv::new(video_hwnd) {
                 Ok(mpv) => {
                     if ready_tx.send(Ok(())).is_ok() {
-                        playback_loop(mpv, rx, state);
+                        playback_loop(mpv, rx, state, &directory);
                     }
                 }
                 Err(error) => {
@@ -223,6 +223,7 @@ struct LogMessage {
 // Function pointers remain valid because the library outlives the handle.
 struct Mpv {
     _library: Library,
+    resolver_options: String,
     ctx: Handle,
     option: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     property: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
@@ -261,6 +262,11 @@ impl Mpv {
                 b"mpv_request_log_messages\0",
             )?;
             let mut mpv = Self {
+                resolver_options: format!(
+                    "ignore-config=,no-playlist=,no-cookies-from-browser=,user-agent={},js-runtimes={}",
+                    option_quote(crate::youtube::FIREFOX_USER_AGENT),
+                    option_quote(&format!("deno:{}", deno.display()))
+                ),
                 option: *library.get(b"mpv_set_option_string\0")?,
                 property: *library.get(b"mpv_set_property_string\0")?,
                 get: *library.get(b"mpv_get_property_string\0")?,
@@ -325,14 +331,7 @@ impl Mpv {
                     option_quote(&ytdlp.to_string_lossy())
                 ),
             )?;
-            mpv.set_option(
-                "ytdl-raw-options",
-                &format!(
-                    "ignore-config=,no-playlist=,user-agent={},js-runtimes={}",
-                    option_quote(crate::youtube::FIREFOX_USER_AGENT),
-                    option_quote(&format!("deno:{}", deno.display()))
-                ),
-            )?;
+            mpv.set_option("ytdl-raw-options", &mpv.resolver_options)?;
             mpv.check(initialize(mpv.ctx))?;
             mpv.check(request_logs(mpv.ctx, c"error".as_ptr()))?;
             Ok(mpv)
@@ -383,6 +382,34 @@ impl Mpv {
         pointers.push(std::ptr::null());
         self.check(unsafe { (self.command)(self.ctx, pointers.as_ptr()) })
     }
+    // mpv cubes its volume setting. Ramp the actual gain on the playback
+    // thread, leaving the user's volume and mute state untouched.
+    fn fade(&self, volume: u8, down: bool) -> Result<()> {
+        const STEPS: u32 = 12;
+        if volume == 0 {
+            return self.set("volume", "0");
+        }
+        for i in 1..=STEPS {
+            let step = if down { STEPS - i } else { i };
+            let level = f64::from(volume) * (f64::from(step) / f64::from(STEPS)).cbrt();
+            self.set("volume", &level.to_string())?;
+            if down || i < STEPS {
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+        Ok(())
+    }
+
+    fn configure_session(&self, cookies: Option<&std::path::Path>) -> Result<()> {
+        let mut options = self.resolver_options.clone();
+        if let Some(path) = cookies {
+            let path = path.to_str().context("Unsupported temporary folder name.")?;
+            options.push_str(",cookies=");
+            options.push_str(&option_quote(path));
+        }
+        self.set("ytdl-raw-options", &options)
+    }
+
     fn load(&self, id: &str, position: f64) -> Result<i64> {
         // Audio and video share one load. Visibility belongs to the HWND/UI,
         // so changing the surface never reloads media or resets a live stream.
@@ -414,7 +441,57 @@ fn option_quote(value: &str) -> String {
     format!("%{}%{value}", value.len())
 }
 
-fn playback_loop(mpv: Mpv, rx: mpsc::Receiver<Command>, shared: Arc<Mutex<PlaybackSnapshot>>) {
+#[derive(Default)]
+struct SeekFade {
+    pending: Option<Instant>,
+    saw_seek: bool,
+}
+
+impl SeekFade {
+    fn start(&mut self, mpv: &Mpv, seconds: f64, mode: &str, volume: u8) -> Result<()> {
+        if volume != 0 && mpv.get("pause").as_deref() != Some("yes") {
+            let first = self.pending.is_none();
+            self.pending = Some(Instant::now());
+            self.saw_seek = false;
+            if first {
+                mpv.fade(volume, true)?;
+            }
+        }
+        mpv.command(&["seek", &seconds.to_string(), mode])
+    }
+
+    fn event(&mut self, mpv: &Mpv, event: i32, volume: u8) -> Result<()> {
+        let Some(since) = self.pending else { return Ok(()) };
+        // A restart from the previous load can still be queued. Require the
+        // matching seek first. A rejected/no-op seek may send neither event.
+        const MPV_EVENT_SEEK: i32 = 20;
+        const MPV_EVENT_PLAYBACK_RESTART: i32 = 21;
+        if event == MPV_EVENT_SEEK {
+            self.saw_seek = true;
+        }
+        if ((event == MPV_EVENT_PLAYBACK_RESTART && self.saw_seek)
+            || since.elapsed() >= Duration::from_secs(1))
+            && mpv.get("seeking").as_deref() != Some("yes")
+        {
+            *self = Self::default();
+            mpv.fade(volume, false)?;
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, mpv: &Mpv, volume: u8) {
+        if self.pending.take().is_some() {
+            let _ = mpv.set("volume", &volume.to_string());
+        }
+    }
+}
+
+fn playback_loop(
+    mpv: Mpv,
+    rx: mpsc::Receiver<Command>,
+    shared: Arc<Mutex<PlaybackSnapshot>>,
+    directory: &std::path::Path,
+) {
     let mut state = PlaybackSnapshot {
         volume: 55,
         ..Default::default()
@@ -423,11 +500,14 @@ fn playback_loop(mpv: Mpv, rx: mpsc::Receiver<Command>, shared: Arc<Mutex<Playba
     let mut access_problem = None;
     let mut loaded = false;
     let mut poll = Instant::now();
+    let mut fade = SeekFade::default();
+    let mut cookies = None;
     loop {
         for command in rx.try_iter() {
             let result = match command {
                 Command::Shutdown => return,
                 Command::Load(generation, id, position) => {
+                    fade.cancel(&mpv, state.volume);
                     expected = None;
                     started = None;
                     state.generation = generation;
@@ -443,10 +523,16 @@ fn playback_loop(mpv: Mpv, rx: mpsc::Receiver<Command>, shared: Arc<Mutex<Playba
                     access_problem = None;
                     state.state = PlaybackState::Loading;
                     loaded = false;
-                    mpv.load(&state.video_id, position)
-                        .map(|id| expected = Some(id))
+                    crate::session::playback_copy(directory).and_then(|file| {
+                        mpv.configure_session(file.as_ref().map(|f| f.path()).as_deref())?;
+                        cookies = file;
+                        expected = Some(mpv.load(&state.video_id, position)?);
+                        Ok(())
+                    })
                 }
                 Command::Stop => {
+                    cookies.take();
+                    fade.cancel(&mpv, state.volume);
                     expected = None;
                     access_problem = None;
                     state.error = None;
@@ -475,20 +561,26 @@ fn playback_loop(mpv: Mpv, rx: mpsc::Receiver<Command>, shared: Arc<Mutex<Playba
                             }
                             Seek::Relative(seconds) => (seconds, "relative+exact"),
                         };
-                        mpv.command(&["seek", &seconds.to_string(), mode])
+                        fade.start(&mpv, seconds, mode, state.volume)
                     } else {
                         Ok(())
                     }
                 }
                 Command::Volume(volume) => {
                     state.volume = volume;
-                    mpv.set("volume", &volume.to_string())
+                    if fade.pending.is_none() {
+                        mpv.set("volume", &volume.to_string())
+                    } else {
+                        Ok(())
+                    }
                 }
             };
             if let Err(error) = result {
                 expected = None;
                 started = None;
                 let _ = mpv.command(&["stop"]);
+                cookies.take();
+                fade.cancel(&mpv, state.volume);
                 state.state = PlaybackState::Error;
                 state.has_video = false;
                 state.seekable = false;
@@ -515,6 +607,7 @@ fn playback_loop(mpv: Mpv, rx: mpsc::Receiver<Command>, shared: Arc<Mutex<Playba
                 started = Some(unsafe { *event.data.cast::<i64>() });
             }
             8 if started.is_some() && started == expected => {
+                cookies.take();
                 loaded = true;
                 state.title = mpv.get("media-title").unwrap_or_default();
                 // ytdl_hook exposes its existing extraction result. Read this
@@ -534,6 +627,8 @@ fn playback_loop(mpv: Mpv, rx: mpsc::Receiver<Command>, shared: Arc<Mutex<Playba
             7 if !event.data.is_null() => {
                 let end = unsafe { &*event.data.cast::<EndFile>() };
                 if Some(end.entry) == expected {
+                    cookies.take();
+                    fade.cancel(&mpv, state.volume);
                     loaded = false;
                     state.has_video = false;
                     state.seekable = false;
@@ -549,6 +644,10 @@ fn playback_loop(mpv: Mpv, rx: mpsc::Receiver<Command>, shared: Arc<Mutex<Playba
                 }
             }
             _ => {}
+        }
+        if let Err(error) = fade.event(&mpv, event.id, state.volume) {
+            let _ = mpv.set("volume", &state.volume.to_string());
+            state.error = Some(error.to_string());
         }
         if loaded && poll.elapsed() >= Duration::from_millis(200) {
             state.position = mpv.number("time-pos");
@@ -693,12 +792,102 @@ mod tests {
     fn bundled_engine_initializes_without_webview() {
         let mpv = Mpv::new(0).unwrap();
         assert!(mpv.get("mpv-version").is_some());
+        let path = std::path::Path::new("C:/test folder,2/cookies.txt");
+        mpv.configure_session(Some(path)).unwrap();
+        let opts = mpv.get("ytdl-raw-options").unwrap();
+        assert!(opts.contains("cookies.txt") && opts.contains("ignore-config"));
+        mpv.configure_session(None).unwrap();
+        let opts = mpv.get("ytdl-raw-options").unwrap();
+        assert!(!opts.contains("cookies.txt") && opts.contains("js-runtimes"));
+    }
+    #[test]
+    #[ignore = "Requires libmpv. No network or audio output."]
+    fn seek_fade_ignores_stale_restarts_and_respects_new_volume() {
+        let mpv = Mpv::new(0).unwrap();
+        mpv.set("volume", "0").unwrap();
+        let mut fade = SeekFade {
+            pending: Some(Instant::now()),
+            saw_seek: false,
+        };
+        fade.event(&mpv, 21, 60).unwrap();
+        assert_eq!(mpv.number("volume"), 0.);
+        fade.event(&mpv, 20, 60).unwrap();
+        fade.event(&mpv, 21, 0).unwrap();
+        assert_eq!(mpv.number("volume"), 0.);
+        assert!(fade.pending.is_none());
+        fade.pending = Some(Instant::now());
+        fade.cancel(&mpv, 23);
+        assert_eq!(mpv.number("volume"), 23.);
+        assert!(fade.pending.is_none());
+        fade.pending = Some(Instant::now() - Duration::from_secs(2));
+        fade.event(&mpv, 0, 42).unwrap();
+        assert_eq!(mpv.number("volume"), 42.);
+        assert!(fade.pending.is_none());
+    }
+    #[test]
+    #[ignore = "Requires libmpv. Writes only synthetic audio to a temporary PCM file."]
+    fn seek_does_not_splice_opposite_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcm = dir.path().join("seek.pcm");
+        let wav = dir.path().join("levels.wav");
+        // Two constant levels with opposite signs: the only edge in the
+        // recording must be the seek across the middle of the file.
+        let mut data = b"RIFF".to_vec();
+        let bytes = 48_000u32 * 23 * 2;
+        data.extend((bytes + 36).to_le_bytes());
+        data.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        data.extend(48_000u32.to_le_bytes());
+        data.extend(96_000u32.to_le_bytes());
+        data.extend(b"\x02\0\x10\0data");
+        data.extend(bytes.to_le_bytes());
+        for value in [16_000i16, -16_000] {
+            data.extend(value.to_le_bytes().repeat(552_000));
+        }
+        std::fs::write(&wav, data).unwrap();
+        let mpv = Mpv::new(0).unwrap();
+        for (key, value) in [
+            ("ao", "pcm"),
+            ("ao-pcm-file", pcm.to_str().unwrap()),
+            ("ao-pcm-waveheader", "no"),
+            ("audio-format", "s16"),
+            ("audio-channels", "mono"),
+            ("af", "lavfi=[asetnsamples=n=96,arealtime]"),
+            ("volume", "100"),
+        ] {
+            mpv.set(key, value).unwrap();
+        }
+        mpv.command(&["loadfile", wav.to_str().unwrap()]).unwrap();
+        let start = Instant::now();
+        while mpv.number("time-pos") < 0.35 {
+            assert!(start.elapsed() < Duration::from_secs(4), "Playback timeout");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(mpv.get("current-ao").as_deref(), Some("pcm"));
+        let mut fade = SeekFade::default();
+        fade.start(&mpv, 15., "relative+exact", 100).unwrap();
+        let start = Instant::now();
+        while mpv.get("idle-active").as_deref() != Some("yes") {
+            assert!(start.elapsed() < Duration::from_secs(12));
+            let event = unsafe { (*(mpv.event)(mpv.ctx, 0.02)).id };
+            fade.event(&mpv, event, 100).unwrap();
+        }
+        assert!(fade.pending.is_none());
+        drop(mpv);
+        let samples: Vec<_> = std::fs::read(pcm).unwrap().chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as i32).collect();
+        // Ignore zero padding added by the PCM driver after EOF.
+        let end = samples.iter().rposition(|&v| v < -15000).unwrap();
+        assert!(samples[..end].iter().any(|&v| v > 15000));
+        let edge = samples[..=end].windows(2).map(|p| (p[1] - p[0]).abs()).max().unwrap();
+        println!("Maximum PCM step: {edge}");
+        assert!(edge < 5000, "Abrupt audio transition: {edge}");
     }
     #[test]
     #[cfg(feature = "youtube-live-tests")]
     #[ignore = "Real, muted public YouTube playback; requires bundled runtime"]
     fn native_playback_pause_seek_reload_and_shutdown() {
-        let player = NativePlayer::new(0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let player = NativePlayer::new(0, dir.path().to_owned()).unwrap();
         player.set_volume(0).unwrap();
         let first = player.load("zXGb3k-A1Vo", 0.).unwrap();
         let playing = wait(&player, |s| {
@@ -745,7 +934,8 @@ mod tests {
     #[cfg(feature = "youtube-live-tests")]
     #[ignore = "Real, muted public YouTube livestream; requires bundled runtime"]
     fn native_live_stream_loads_video_and_rejects_seeking() {
-        let player = NativePlayer::new(0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let player = NativePlayer::new(0, dir.path().to_owned()).unwrap();
         player.set_volume(0).unwrap();
         let generation = player.load("tRsQsTMvPNg", 0.).unwrap();
         let live = wait(&player, |s| {

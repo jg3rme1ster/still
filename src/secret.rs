@@ -41,7 +41,7 @@ pub fn clear(directory: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn protect(bytes: &[u8], decrypt: bool) -> Result<Vec<u8>> {
+pub(crate) fn protect(bytes: &[u8], decrypt: bool) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -78,7 +78,7 @@ fn protect(bytes: &[u8], decrypt: bool) -> Result<Vec<u8>> {
             )
         };
         if success == 0 {
-            bail!("Windows could not protect or decrypt the API key.");
+            bail!("Windows could not protect or decrypt the saved credentials.");
         }
         let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         LocalFree(output.pbData as _);
@@ -87,8 +87,8 @@ fn protect(bytes: &[u8], decrypt: bool) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
-    bail!("This build requires Windows to store API keys.")
+pub(crate) fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
+    bail!("This build requires Windows to store credentials.")
 }
 
 #[cfg(all(test, windows))]

@@ -21,6 +21,8 @@ mod runtime;
 #[cfg(all(windows, any(feature = "desktop", test)))]
 mod setup;
 mod secret;
+#[cfg(any(feature = "desktop", test))]
+mod session;
 mod store;
 #[cfg(any(feature = "desktop", test))]
 mod tray_hover;

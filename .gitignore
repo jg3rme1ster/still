@@ -5,3 +5,5 @@
 /.still-update-*/
 /.still-update.pending
 /still.exe
+*cookies*.txt
+*.dpapi

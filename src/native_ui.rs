@@ -135,6 +135,8 @@ enum Action {
     Setting(&'static str),
     SaveKey,
     ClearKey,
+    ImportSession,
+    ForgetSession,
     OpenYoutube(String),
     OpenYoutubeChannel(String),
     Update,
@@ -211,6 +213,8 @@ struct RadioApp {
     name_input: Entity<Input>,
     search_input: Entity<Input>,
     key_input: Entity<Input>,
+    session_saved: bool,
+    session_busy: bool,
     _subscriptions: Vec<Subscription>,
     notice: Option<(String, Instant, bool)>,
     marquee_overflow: Rc<Cell<bool>>,
@@ -327,7 +331,6 @@ struct Palette {
     accent: u32,
     // Hover and keyboard-focus shades of a surface filled with the accent.
     accent_hover: u32,
-    accent_focus: u32,
     soft: u32,
     // Destructive actions and error text.
     danger: u32,
@@ -346,7 +349,6 @@ impl Palette {
             muted: 0x9a93ac,
             accent: 0xb7a3ff,
             accent_hover: 0xc7b7ff,
-            accent_focus: 0xdacfff,
             soft: 0x302544,
             danger: 0xef8497,
             error_bg: 0x593042,
@@ -363,7 +365,6 @@ impl Palette {
             muted: 0x787081,
             accent: 0x7650bd,
             accent_hover: 0x8763cc,
-            accent_focus: 0x9b7bd9,
             soft: 0xe9ddfa,
             danger: 0xb42346,
             error_bg: 0xfbdde3,
@@ -1292,6 +1293,17 @@ impl RadioApp {
                     self.send(Work::SaveKey(key));
                 }
                 Action::ClearKey => self.send(Work::ClearKey),
+                Action::ImportSession | Action::ForgetSession => {
+                    if !self.session_busy {
+                        let work = if matches!(action, Action::ImportSession) {
+                            Work::ImportSession
+                        } else {
+                            Work::ForgetSession
+                        };
+                        self.work.send(work).map_err(|_| anyhow::anyhow!("The library is unavailable."))?;
+                        self.session_busy = true;
+                    }
+                }
                 Action::Quit => self.begin_quit(cx),
                 Action::Update => match &self.updates.status {
                     UpdateStatus::Available(_) => self.updates.download(),
@@ -1428,6 +1440,21 @@ impl RadioApp {
                     self.reconcile(cx);
                 }
                 WorkResult::Notice(message) => self.notice(message, false),
+                WorkResult::Session(result) => {
+                    self.session_busy = false;
+                    match result {
+                        Ok(Some(saved)) => {
+                            self.session_saved = saved;
+                            self.notice(if saved {
+                                "Session saved. Press Play to retry."
+                            } else {
+                                "Session removed. New tracks will play signed out."
+                            }, false);
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.notice(error.to_string(), true),
+                    }
+                }
                 WorkResult::KeySaved(library) => {
                     self.library = library;
                     self.reconcile(cx);
@@ -2188,20 +2215,7 @@ impl RadioApp {
                 button.min_w(px(150.))
             })
             .when(enabled, |button| {
-                // GPUI 0.2.2 replaces an element's whole text style with the
-                // one of a state style instead of merging the two. A focus
-                // style that sets the text colour therefore repeats size and
-                // weight; without them the label grew as soon as a click gave
-                // the button the focus.
-                button
-                    .hover(move |style| style.bg(rgb(p.soft)))
-                    .focus(move |style| {
-                        style
-                            .bg(rgb(p.line))
-                            .text_color(rgb(p.text))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                    })
+                button.hover(move |style| style.bg(rgb(p.soft)))
             })
             .child(label);
         self.clickable(surface, action, enabled, cx)
@@ -2247,10 +2261,7 @@ impl RadioApp {
             .flex()
             .items_center()
             .gap_3()
-            .when(enabled, |row| {
-                row.hover(move |style| style.bg(rgb(p.soft)))
-                    .focus(move |style| style.bg(rgb(p.line)))
-            })
+            .when(enabled, |row| row.hover(move |style| style.bg(rgb(p.soft))))
             .child(toggle_icon(symbol, color, active).flex_shrink_0())
             .child(
                 div()
@@ -2304,9 +2315,7 @@ impl RadioApp {
             .bg(rgb(if active { p.soft } else { p.panel }))
             .group_hover("browse-row", move |style| style.bg(rgb(p.raised)))
             .when(enabled, |button| {
-                button
-                    .hover(move |style| style.bg(rgb(p.soft)))
-                    .focus(move |style| style.bg(rgb(p.line)))
+                button.hover(move |style| style.bg(rgb(p.soft)))
             })
             // The tooltip stays on a disabled button: it names the control.
             .tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
@@ -2335,8 +2344,6 @@ impl RadioApp {
             (Page::Settings, "settings", "Settings"),
         ] {
             let active = self.page == page;
-            // The focus style repeats the label size: it replaces the tab's
-            // text style as a whole, see `button_state`.
             let label_size = px(if bottom { 10. } else { 12. });
             let surface = div()
                 .id(SharedString::from(format!("nav-{page:?}")))
@@ -2348,13 +2355,7 @@ impl RadioApp {
                 .bg(rgb(if active { p.soft } else { p.panel }))
                 .text_color(rgb(if active { p.accent } else { p.muted }))
                 .text_size(label_size)
-                .hover(move |style| style.bg(rgb(if active { p.soft } else { p.raised })))
-                .focus(move |style| {
-                    style
-                        .bg(rgb(p.line))
-                        .text_color(rgb(p.text))
-                        .text_size(label_size)
-                });
+                .hover(move |style| style.bg(rgb(if active { p.soft } else { p.raised })));
             let mut button = self.clickable(surface, Action::Page(page), true, cx);
             if bottom {
                 button = button
@@ -2437,8 +2438,7 @@ impl RadioApp {
             .mb_2()
             .rounded_xl()
             .bg(rgb(if active { p.soft } else { p.panel }))
-            .hover(move |style| style.bg(rgb(p.raised)))
-            .focus(move |style| style.bg(rgb(p.soft)));
+            .hover(move |style| style.bg(rgb(p.raised)));
         self.clickable(surface, action, true, cx)
     }
 
@@ -2829,7 +2829,6 @@ impl RadioApp {
                     .items_center()
                     .justify_center()
                     .hover(|style| style.bg(rgb(0x544767)))
-                    .focus(|style| style.bg(rgb(0x4c405e)))
                     .active(|style| style.bg(rgb(0x66547e)))
                     .child(icon(symbol, 0xf4efff).size(px(35.)));
                 let button = self.clickable(surface, Action::SeekBy(seconds), true, cx);
@@ -3194,7 +3193,6 @@ impl RadioApp {
                                 .items_center()
                                 .justify_center()
                                 .hover(move |style| style.bg(rgb(p.accent_hover)))
-                                .focus(move |style| style.bg(rgb(p.accent_focus)))
                                 .tooltip(|_, cx| cx.new(|_| Hint("Play / pause".into())).into())
                                 .child(
                                     // The page background contrasts with the
@@ -3246,7 +3244,6 @@ impl RadioApp {
                                 .items_center()
                                 .justify_center()
                                 .hover(move |style| style.bg(rgb(p.soft)))
-                                .focus(move |style| style.bg(rgb(p.line)))
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| Hint(if muted { "Unmute" } else { "Mute" }.into()))
                                         .into()
@@ -4196,6 +4193,51 @@ impl RadioApp {
             .child(
                 div()
                     .mt_6()
+                    .mb_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("YouTube playback"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(if self.session_saved {
+                        "Session saved for this Windows user"
+                    } else {
+                        "No saved session"
+                    }),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child("Cookies grant account access. YouTube may restrict accounts used with yt-dlp."),
+            )
+            .child(
+                div()
+                    .mt_3()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.button_state(
+                        "Import cookies.txt",
+                        Action::ImportSession,
+                        true,
+                        !self.session_busy,
+                        cx,
+                    ))
+                    .child(self.button_state(
+                        "Forget session",
+                        Action::ForgetSession,
+                        false,
+                        self.session_saved && !self.session_busy,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .mt_6()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Channel indexing"),
             )
@@ -4837,7 +4879,7 @@ pub fn run(state: AppState) -> Result<()> {
                         desktop
                             .borrow_mut()
                             .set_always_on_top(settings.always_on_top)?;
-                        let player = NativePlayer::new(desktop.borrow().video_hwnd())?;
+                        let player = NativePlayer::new(desktop.borrow().video_hwnd(), state.directory.clone())?;
                         // Muting survives a restart; the level itself is kept.
                         player.set_volume(if settings.muted { 0 } else { settings.volume })?;
                         Ok((desktop, player))
@@ -4917,6 +4959,8 @@ pub fn run(state: AppState) -> Result<()> {
                             .unwrap_or_default();
                         let queue_radio = current.as_ref().is_some_and(|v| v.live_status == "live");
                         RadioApp {
+                            session_saved: crate::session::saved(&state.directory),
+                            session_busy: false,
                             state,
                             library,
                             settings,

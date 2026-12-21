@@ -1,10 +1,10 @@
 [package]
 name = "still-radio"
-version = "0.0.17"
+version = "0.0.18"
 repository = "https://github.com/jg3rme1ster/still"
 description = "A personal YouTube radio player with channels, live stations and custom playlists"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "GPL-3.0-only"
 
 [features]
@@ -28,7 +28,7 @@ raw-window-handle = { version = "0.6", optional = true }
 rfd = { version = "0.15", optional = true }
 libloading = { version = "0.8", optional = true }
 unicode-segmentation = "1"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -45,6 +45,9 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsA
 [dev-dependencies]
 libloading = "0.8"
 rfd = "0.15"
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 strip = true

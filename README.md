@@ -1,4 +1,4 @@
-# still. 0.0.17
+# still. 0.0.18
 
 still. is a portable YouTube radio player for Windows x64. Keep a live station playing from the system tray, browse the videos from your favorite channels, or build a playlist in your own order. The player runs natively in Rust with GPUI, libmpv and SQLite.
 
@@ -24,7 +24,7 @@ The compact player has four tabs at the bottom: **Player**, **Library**, **Playl
 - **Right-click the icon** to open either view, play or pause, skip tracks, or quit. Windows draws the tray menu using its system colors and high-contrast settings. The header’s tray button and Alt+F4 hide the window, and **Settings → Quit still.** ends the application. Opening still. again with the same data folder brings back the running instance. The tray tooltip names the current track.
 - **Use the media keys** on your keyboard or headset to play, pause and skip. The Windows media flyout shows the current track and channel.
 - **Select a track** to start its queue. Browse the library while it plays. The compact player shows the queue below the current track. The full window displays it alongside the player. The next track is always at the top: **Shuffle** reorders the queue itself and plays every track once before any repeats, and turning it off restores the original order. **Repeat** cycles through all, one and off. With repeat off, playback stops after the last track. The transport controls stay in place, and the other compact tabs have a mini player.
-- **Set the volume** with the slider, the mouse wheel over it or the arrow keys. The speaker icon mutes without losing the level. Dragging the seek bar previews the position and seeks when you release it.
+- **Set the volume** with the slider, the mouse wheel over it or the arrow keys. The speaker icon mutes without losing the level. Dragging the seek bar previews the position and seeks when you release it. During playback the sound fades out briefly before a seek and fades back in when playback resumes.
 - **A video that YouTube removed, made private or blocked in your country** is skipped when the queue has other tracks. Any other playback error stops playback and stays visible under the title.
 - **Toggle the camera** to switch between the video and the animated record. Audio and video load together, so switching preserves the position and pause state. The record and equalizer animate at up to 24 frames per second and rest while paused, hidden or when Windows animations are off.
 - **Hover over the video or record** to seek back or forward 15 seconds. The left and right controls also work while paused. For live streams, the seek bar is disabled and the seek controls are hidden.
@@ -66,6 +66,14 @@ The JSON format uses `"format": "still-playlists"` and `"version": 1`. Category 
 Imports create new playlists in one transaction. Reimporting the same file creates another copy. Existing hide and block choices take precedence. Imported tracks play without a channel subscription, and imported favorites appear in Favorites. For a missing title, the player displays `YouTube · <video ID>`. A later channel refresh can supply newer metadata without losing the imported track.
 
 Files must be UTF-8 and at most 8 MiB. JSON supports up to 100 playlists and 20,000 track or exclusion entries per file. The importer validates IDs, versions, fields and public links. M3U8 accepts HTTPS YouTube links or video IDs, keeps the first occurrence of a duplicate, and creates a manual playlist.
+
+## Optional signed-in playback
+
+Playback starts signed out by default. **Settings → YouTube playback → Import cookies.txt** accepts an existing YouTube session for the next track load or manual retry. Sign in on YouTube in your browser and use a YouTube-only Netscape cookie export as described in the [yt-dlp documentation](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). The file must be UTF-8, at most 512 KiB, and contain a current login. still. never asks for a password or reads browser profiles. A saved session is not proof that YouTube will accept it.
+
+**Keep the export private.** It grants access to your account. Never send it to anyone or put it in a repository. yt-dlp warns that YouTube can restrict or ban accounts. A session does not guarantee playback or remove verification and request limits. If asked to verify, open the track on YouTube. If rate limited, wait before retrying.
+
+The player stores the session under `data/youtube-session.dpapi`, encrypted for your Windows user. It gives yt-dlp a separate, temporary plaintext copy while resolving a track. The copy is removed after loading or failure; an abnormal shutdown can leave a copy in the Windows temporary folder. The original export remains your responsibility. Import a fresh file to replace an expired session. **Forget session** removes the saved copy for future loads. It does not sign you out in the browser or revoke a stream already requested. Channel indexing, link metadata and playlist exports never use the session.
 
 ## Channel indexing
 

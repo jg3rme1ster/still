@@ -1,0 +1,7 @@
+0.0.18 – 2026-12-21
+
+- Buttons no longer stay highlighted after a click. Active tabs and toggled options still show their state.
+- Short audio fades reduce clicks when seeking.
+- Optionally import a YouTube-only cookies.txt for playback. The session is stored locally with Windows protection and can be removed in Settings.
+- Updated the bundled SQLite library to fix RUSTSEC-2026-0459.
+- Updated libmpv, yt-dlp and Deno to the latest stable versions checked for this release.
