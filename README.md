@@ -1,4 +1,4 @@
-# still. 0.0.18
+# still. 0.0.19
 
 still. is a portable YouTube radio player for Windows x64. Keep a live station playing from the system tray, browse the videos from your favorite channels, or build a playlist in your own order. The player runs natively in Rust with GPUI, libmpv and SQLite.
 

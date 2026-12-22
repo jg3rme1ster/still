@@ -3,6 +3,7 @@
 pub use crate::media_keys::Playback;
 use crate::media_keys::MediaKeys;
 use crate::native_tray_menu::NativeTrayMenu;
+use crate::player::PlaybackRequest;
 use crate::tray_hover::{Action, HoverState, Presentation};
 use anyhow::{Context, Result, bail};
 use std::{sync::mpsc::Sender, time::Instant};
@@ -43,7 +44,7 @@ struct VideoLayout {
 
 #[derive(Clone, Debug)]
 pub enum DesktopEvent {
-    TogglePlayback,
+    Playback(PlaybackRequest),
     Previous,
     Next,
     WindowMode(bool),
@@ -187,10 +188,10 @@ impl Desktop {
             "still.".to_owned()
         } else {
             // The shell stores at most 127 UTF-16 units per tooltip.
-            let state = if playback == Playback::Paused {
-                " (paused)"
-            } else {
-                ""
+            let state = match playback {
+                Playback::Paused => " (paused)",
+                Playback::Loading => " (connecting)",
+                _ => "",
             };
             // Direct links have no channel to name.
             let line = if artist.is_empty() {
@@ -610,7 +611,7 @@ impl Desktop {
                     self.show_at(true, cursor().ok(), true)?;
                 }
                 "still-full" => self.show(false)?,
-                "still-play" => self.emit(DesktopEvent::TogglePlayback),
+                "still-play" => self.emit(DesktopEvent::Playback(PlaybackRequest::Toggle)),
                 "still-previous" => self.emit(DesktopEvent::Previous),
                 "still-next" => self.emit(DesktopEvent::Next),
                 "still-quit" => self.emit(DesktopEvent::Quit),

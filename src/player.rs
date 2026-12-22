@@ -88,11 +88,16 @@ enum Seek {
     Absolute(f64),
     Relative(f64),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackRequest {
+    Toggle,
+    Play,
+    Pause,
+}
+
 enum Command {
     Load(u64, String, f64),
-    Toggle,
-    #[cfg(test)]
-    Pause,
+    Playback(u64, PlaybackRequest),
     Stop,
     Seek(u64, Seek),
     Volume(u8),
@@ -162,12 +167,8 @@ impl NativePlayer {
         self.send(Command::Load(generation, id.into(), position.max(0.)))?;
         Ok(generation)
     }
-    pub fn toggle(&self) -> Result<()> {
-        self.send(Command::Toggle)
-    }
-    #[cfg(test)]
-    pub fn pause(&self) -> Result<()> {
-        self.send(Command::Pause)
+    pub fn request_playback(&self, generation: u64, request: PlaybackRequest) -> Result<()> {
+        self.send(Command::Playback(generation, request))
     }
     pub fn stop(&self) -> Result<()> {
         self.send(Command::Stop)
@@ -382,6 +383,15 @@ impl Mpv {
         pointers.push(std::ptr::null());
         self.check(unsafe { (self.command)(self.ctx, pointers.as_ptr()) })
     }
+
+    fn request_playback(&self, request: PlaybackRequest) -> Result<()> {
+        match request {
+            PlaybackRequest::Toggle => self.command(&["cycle", "pause"]),
+            PlaybackRequest::Play => self.set("pause", "no"),
+            PlaybackRequest::Pause => self.set("pause", "yes"),
+        }
+    }
+
     // mpv cubes its volume setting. Ramp the actual gain on the playback
     // thread, leaving the user's volume and mute state untouched.
     fn fade(&self, volume: u8, down: bool) -> Result<()> {
@@ -441,6 +451,8 @@ fn option_quote(value: &str) -> String {
     format!("%{}%{value}", value.len())
 }
 
+const MPV_EVENT_PLAYBACK_RESTART: i32 = 21;
+
 #[derive(Default)]
 struct SeekFade {
     pending: Option<Instant>,
@@ -448,16 +460,20 @@ struct SeekFade {
 }
 
 impl SeekFade {
-    fn start(&mut self, mpv: &Mpv, seconds: f64, mode: &str, volume: u8) -> Result<()> {
+    fn seek(&mut self, mpv: &Mpv, seconds: f64, mode: &str, volume: u8) {
         if volume != 0 && mpv.get("pause").as_deref() != Some("yes") {
             let first = self.pending.is_none();
             self.pending = Some(Instant::now());
             self.saw_seek = false;
-            if first {
-                mpv.fade(volume, true)?;
+            if first && mpv.fade(volume, true).is_err() {
+                self.cancel(mpv, volume);
             }
         }
-        mpv.command(&["seek", &seconds.to_string(), mode])
+        if mpv.command(&["seek", &seconds.to_string(), mode]).is_err() {
+            // mpv can reach EOF before the command. Restore the volume and
+            // leave the end event for the playback loop.
+            self.cancel(mpv, volume);
+        }
     }
 
     fn event(&mut self, mpv: &Mpv, event: i32, volume: u8) -> Result<()> {
@@ -465,7 +481,6 @@ impl SeekFade {
         // A restart from the previous load can still be queued. Require the
         // matching seek first. A rejected/no-op seek may send neither event.
         const MPV_EVENT_SEEK: i32 = 20;
-        const MPV_EVENT_PLAYBACK_RESTART: i32 = 21;
         if event == MPV_EVENT_SEEK {
             self.saw_seek = true;
         }
@@ -545,9 +560,13 @@ fn playback_loop(
                     state.is_live = false;
                     mpv.command(&["stop"])
                 }
-                Command::Toggle => mpv.command(&["cycle", "pause"]),
-                #[cfg(test)]
-                Command::Pause => mpv.set("pause", "yes"),
+                Command::Playback(generation, request)
+                    if generation == state.generation
+                        && matches!(state.state, PlaybackState::Playing | PlaybackState::Paused) =>
+                {
+                    mpv.request_playback(request)
+                }
+                Command::Playback(..) => Ok(()),
                 Command::Seek(generation, target) => {
                     if generation == state.generation
                         && state.seekable
@@ -561,10 +580,9 @@ fn playback_loop(
                             }
                             Seek::Relative(seconds) => (seconds, "relative+exact"),
                         };
-                        fade.start(&mpv, seconds, mode, state.volume)
-                    } else {
-                        Ok(())
+                        fade.seek(&mpv, seconds, mode, state.volume);
                     }
+                    Ok(())
                 }
                 Command::Volume(volume) => {
                     state.volume = volume;
@@ -618,11 +636,6 @@ fn playback_loop(
                     mpv.get("user-data/mpv/ytdl/json-subprocess-result")
                         .as_deref(),
                 );
-                state.state = if mpv.get("pause").as_deref() == Some("yes") {
-                    PlaybackState::Paused
-                } else {
-                    PlaybackState::Playing
-                };
             }
             7 if !event.data.is_null() => {
                 let end = unsafe { &*event.data.cast::<EndFile>() };
@@ -649,7 +662,13 @@ fn playback_loop(
             let _ = mpv.set("volume", &state.volume.to_string());
             state.error = Some(error.to_string());
         }
-        if loaded && poll.elapsed() >= Duration::from_millis(200) {
+        // FILE_LOADED is enough to read metadata, but frames may still be
+        // buffering. Only PLAYBACK_RESTART makes the transport ready.
+        if loaded
+            && (event.id == MPV_EVENT_PLAYBACK_RESTART
+                || state.state != PlaybackState::Loading
+                    && poll.elapsed() >= Duration::from_millis(200))
+        {
             state.position = mpv.number("time-pos");
             state.duration = mpv.number("duration");
             state.has_video = mpv.number("vid") > 0.;
@@ -687,6 +706,21 @@ fn resolved_live_status(id: &str, metadata: Option<&str>, extracted: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_wav(path: &std::path::Path, levels: &[(i16, usize)]) {
+        let bytes = levels.iter().map(|(_, samples)| samples * 2).sum::<usize>() as u32;
+        let mut data = b"RIFF".to_vec();
+        data.extend((bytes + 36).to_le_bytes());
+        data.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        data.extend(48_000u32.to_le_bytes());
+        data.extend(96_000u32.to_le_bytes());
+        data.extend(b"\x02\0\x10\0data");
+        data.extend(bytes.to_le_bytes());
+        for &(value, samples) in levels {
+            data.extend(value.to_le_bytes().repeat(samples));
+        }
+        std::fs::write(path, data).unwrap();
+    }
 
     #[cfg(feature = "youtube-live-tests")]
     fn wait(
@@ -824,6 +858,51 @@ mod tests {
         assert_eq!(mpv.number("volume"), 42.);
         assert!(fade.pending.is_none());
     }
+
+    #[test]
+    #[ignore = "Requires libmpv. Plays a short local WAV into the silent audio output."]
+    fn rejected_seek_preserves_eof_and_restores_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("short.wav");
+        write_wav(&wav, &[(0, 9_600)]);
+        let mpv = Mpv::new(0).unwrap();
+        mpv.set("ao", "null").unwrap();
+        mpv.command(&["loadfile", wav.to_str().unwrap()]).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut file_loaded = false;
+        loop {
+            assert!(Instant::now() < deadline, "Local playback did not start");
+            let event = unsafe { (*(mpv.event)(mpv.ctx, 0.05)).id };
+            if event == 8 {
+                file_loaded = true;
+            } else if event == MPV_EVENT_PLAYBACK_RESTART {
+                assert!(file_loaded);
+                break;
+            }
+        }
+        while mpv.get("idle-active").as_deref() != Some("yes") {
+            assert!(Instant::now() < deadline, "Local playback did not end");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(mpv.command(&["seek", "15", "relative+exact"]).is_err());
+        let mut fade = SeekFade::default();
+        fade.seek(&mpv, 15., "relative+exact", 55);
+        assert!(fade.pending.is_none());
+        assert_eq!(mpv.number("volume"), 55.);
+
+        loop {
+            assert!(Instant::now() < deadline, "EOF event was lost");
+            let event = unsafe { &*(mpv.event)(mpv.ctx, 0.05) };
+            if event.id == 7 {
+                assert!(!event.data.is_null());
+                let end = unsafe { &*event.data.cast::<EndFile>() };
+                assert_eq!(end.reason, 0);
+                break;
+            }
+        }
+    }
+
     #[test]
     #[ignore = "Requires libmpv. Writes only synthetic audio to a temporary PCM file."]
     fn seek_does_not_splice_opposite_levels() {
@@ -832,18 +911,7 @@ mod tests {
         let wav = dir.path().join("levels.wav");
         // Two constant levels with opposite signs: the only edge in the
         // recording must be the seek across the middle of the file.
-        let mut data = b"RIFF".to_vec();
-        let bytes = 48_000u32 * 23 * 2;
-        data.extend((bytes + 36).to_le_bytes());
-        data.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-        data.extend(48_000u32.to_le_bytes());
-        data.extend(96_000u32.to_le_bytes());
-        data.extend(b"\x02\0\x10\0data");
-        data.extend(bytes.to_le_bytes());
-        for value in [16_000i16, -16_000] {
-            data.extend(value.to_le_bytes().repeat(552_000));
-        }
-        std::fs::write(&wav, data).unwrap();
+        write_wav(&wav, &[(16_000, 552_000), (-16_000, 552_000)]);
         let mpv = Mpv::new(0).unwrap();
         for (key, value) in [
             ("ao", "pcm"),
@@ -864,7 +932,8 @@ mod tests {
         }
         assert_eq!(mpv.get("current-ao").as_deref(), Some("pcm"));
         let mut fade = SeekFade::default();
-        fade.start(&mpv, 15., "relative+exact", 100).unwrap();
+        fade.seek(&mpv, 15., "relative+exact", 100);
+        assert!(fade.pending.is_some());
         let start = Instant::now();
         while mpv.get("idle-active").as_deref() != Some("yes") {
             assert!(start.elapsed() < Duration::from_secs(12));
@@ -885,6 +954,24 @@ mod tests {
     #[test]
     #[cfg(feature = "youtube-live-tests")]
     #[ignore = "Real, muted public YouTube playback; requires bundled runtime"]
+    fn another_play_request_does_not_pause_a_connecting_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = NativePlayer::new(0, dir.path().to_owned()).unwrap();
+        player.set_volume(0).unwrap();
+        let generation = player.load("zXGb3k-A1Vo", 0.).unwrap();
+        wait(&player, |s| s.generation == generation && s.state == PlaybackState::Loading);
+        for request in [PlaybackRequest::Toggle, PlaybackRequest::Play] {
+            player.request_playback(generation, request).unwrap();
+        }
+        wait(&player, |s| {
+            assert_ne!(s.state, PlaybackState::Paused, "A second Play paused the load");
+            s.generation == generation && s.state == PlaybackState::Playing && s.position >= 1.
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "youtube-live-tests")]
+    #[ignore = "Real, muted public YouTube playback; requires bundled runtime"]
     fn native_playback_pause_seek_reload_and_shutdown() {
         let dir = tempfile::tempdir().unwrap();
         let player = NativePlayer::new(0, dir.path().to_owned()).unwrap();
@@ -898,7 +985,8 @@ mod tests {
                 && s.seekable
         });
         assert!(!playing.is_live);
-        player.pause().unwrap();
+        player.request_playback(first, PlaybackRequest::Pause).unwrap();
+        player.request_playback(first, PlaybackRequest::Pause).unwrap();
         wait(&player, |s| s.state == PlaybackState::Paused);
         player.seek(60.).unwrap();
         wait(&player, |s| {
@@ -913,16 +1001,24 @@ mod tests {
         wait(&player, |s| {
             s.state == PlaybackState::Paused && (s.position - 75.).abs() < 1.
         });
+        player.request_playback(first, PlaybackRequest::Play).unwrap();
+        player.request_playback(first, PlaybackRequest::Play).unwrap();
+        wait(&player, |s| {
+            s.state == PlaybackState::Playing && s.position > 76.
+        });
         let second = player.load("zXGb3k-A1Vo", 30.).unwrap();
         assert!(second > first);
         wait(&player, |s| {
             s.generation == second && s.state == PlaybackState::Playing && s.position >= 30.
         });
+        player.request_playback(first, PlaybackRequest::Pause).unwrap();
         player.seek_by(first, 15.).unwrap();
         player.seek_by(second, 15.).unwrap();
-        wait(&player, |s| {
+        let reloaded = wait(&player, |s| {
             s.state == PlaybackState::Playing && (45. ..50.).contains(&s.position)
         });
+        player.seek(reloaded.duration - 1.).unwrap();
+        wait(&player, |s| s.generation == second && s.state == PlaybackState::Ended);
         player.stop().unwrap();
         wait(&player, |s| {
             s.state == PlaybackState::Idle && s.video_id.is_empty()
@@ -946,7 +1042,7 @@ mod tests {
             "Expected the public Claude FM stream: {live:?}"
         );
         assert!(!live.seekable);
-        player.pause().unwrap();
+        player.request_playback(generation, PlaybackRequest::Pause).unwrap();
         let paused = wait(&player, |s| s.state == PlaybackState::Paused);
         player.seek(0.).unwrap();
         player.seek_by(generation, 15.).unwrap();

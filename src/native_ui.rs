@@ -4,7 +4,7 @@ use crate::domain::{self, Selection};
 use crate::input::Link;
 use crate::native_input::{Input, InputChanged, InputColors, InputSubmitted};
 use crate::native_worker::{Work, WorkResult, worker};
-use crate::player::{NativePlayer, PlaybackSnapshot, PlaybackState};
+use crate::player::{NativePlayer, PlaybackRequest, PlaybackSnapshot, PlaybackState};
 use crate::updates::{Status as UpdateStatus, Updates};
 use crate::{
     app::AppState,
@@ -667,6 +667,9 @@ impl RadioApp {
         if !domain::can_play(&video) || self.failures.contains(&video.id) {
             return;
         }
+        if self.loading_current() && self.current.as_ref().is_some_and(|v| v.id == video.id) {
+            return;
+        }
         self.save_position();
         if remember {
             if let Some(old) = &self.current {
@@ -802,20 +805,21 @@ impl RadioApp {
             self.play(list[(at + list.len() - 1) % list.len()].clone(), false);
         }
     }
-    fn toggle(&mut self, cx: &App) -> Result<()> {
+    fn request_playback(&mut self, request: PlaybackRequest, cx: &App) -> Result<()> {
+        if self.loading_current() {
+            return Ok(());
+        }
+        if self.playback_matches_current()
+            && matches!(self.playback.state, PlaybackState::Playing | PlaybackState::Paused)
+        {
+            return self.player.request_playback(self.load_generation, request);
+        }
+        if request == PlaybackRequest::Pause {
+            return Ok(());
+        }
         if let Some(video) = self.current.clone() {
             self.failures.remove(&video.id);
-            if self.playback.video_id == video.id
-                && self.playback.generation == self.load_generation
-                && matches!(
-                    self.playback.state,
-                    PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Loading
-                )
-            {
-                self.player.toggle()?;
-            } else {
-                self.play(video, false);
-            }
+            self.play(video, false);
         } else if self.page == Page::Playlists && self.favorites {
             self.start_queue(domain::favorite_videos(&self.library), None, false);
         } else if self.page == Page::Library && self.navigation.current == LibraryView::Radio {
@@ -1021,7 +1025,7 @@ impl RadioApp {
                     self.save_settings();
                 }
                 Action::Hide => self.desktop.borrow_mut().hide()?,
-                Action::Toggle => self.toggle(cx)?,
+                Action::Toggle => self.request_playback(PlaybackRequest::Toggle, cx)?,
                 Action::Next => self.next(false),
                 Action::Previous => self.previous(),
                 Action::VideoToggle => {
@@ -1405,8 +1409,8 @@ impl RadioApp {
                 continue;
             }
             match event {
-                DesktopEvent::TogglePlayback => {
-                    if let Err(error) = self.toggle(cx) {
+                DesktopEvent::Playback(request) => {
+                    if let Err(error) = self.request_playback(request, cx) {
                         self.notice(error.to_string(), true);
                     }
                 }
@@ -1674,12 +1678,9 @@ impl RadioApp {
         let (title, artist) = now_playing.unwrap_or_default();
         let playback = if title.is_empty() {
             Playback::Stopped
-        } else if self.playback_matches_current()
-            && matches!(
-                self.playback.state,
-                PlaybackState::Playing | PlaybackState::Loading
-            )
-        {
+        } else if self.loading_current() {
+            Playback::Loading
+        } else if self.playback_matches_current() && self.playback.state == PlaybackState::Playing {
             Playback::Playing
         } else {
             Playback::Paused
@@ -2648,6 +2649,13 @@ impl RadioApp {
         })
     }
 
+    fn loading_current(&self) -> bool {
+        // A load is pending before the worker has published its first snapshot.
+        self.current.is_some()
+            && (self.load_generation > self.playback.generation
+                || self.playback_matches_current() && self.playback.state == PlaybackState::Loading)
+    }
+
     fn is_live(&self) -> bool {
         self.current
             .as_ref()
@@ -2715,16 +2723,18 @@ impl RadioApp {
         let show_seek = self.stage_hovered && self.can_seek() && self.dialog.is_none();
         // The reason for a failure stays readable under the title after the
         // notice has expired.
-        let failed = self.playback.state == PlaybackState::Error;
-        let status = match self.playback.state {
-            PlaybackState::Loading => Some("Connecting…".to_owned()),
-            PlaybackState::Error => Some(
+        let failed = self.playback_matches_current() && self.playback.state == PlaybackState::Error;
+        let status = if self.loading_current() {
+            Some("Connecting…".to_owned())
+        } else if failed {
+            Some(
                 self.playback
                     .error
                     .clone()
                     .unwrap_or_else(|| "Unavailable".into()),
-            ),
-            _ => None,
+            )
+        } else {
+            None
         };
         // While a notice is shown the native video starts below it.
         let clip_top = self.notice.is_some().then_some(NOTICE_BOTTOM);
@@ -3127,7 +3137,9 @@ impl RadioApp {
     fn controls(&self, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let live = self.is_live();
-        let playing = self.playback.state == PlaybackState::Playing;
+        let loading = self.loading_current();
+        let playing =
+            self.playback_matches_current() && self.playback.state == PlaybackState::Playing;
         let muted = self.settings.muted;
         let has_queue = self.current.is_some() && !self.queue.is_empty();
         div()
@@ -3192,8 +3204,13 @@ impl RadioApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .hover(move |style| style.bg(rgb(p.accent_hover)))
-                                .tooltip(|_, cx| cx.new(|_| Hint("Play / pause".into())).into())
+                                .when(!loading, |button| {
+                                    button.hover(move |style| style.bg(rgb(p.accent_hover)))
+                                })
+                                .tooltip(move |_, cx| {
+                                    let label = if loading { "Connecting…" } else { "Play / pause" };
+                                    cx.new(|_| Hint(label.into())).into()
+                                })
                                 .child(
                                     // The page background contrasts with the
                                     // accent in the dark and the light theme.
@@ -3201,7 +3218,7 @@ impl RadioApp {
                                         .size(px(26.)),
                                 ),
                             Action::Toggle,
-                            true,
+                            !loading,
                             cx,
                         ),
                     )
@@ -3277,6 +3294,7 @@ impl RadioApp {
     }
     fn mini_player(&self, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
+        let loading = self.loading_current();
         let video = self.current.as_ref().unwrap();
         let channel = channel_name(&self.library, video);
         // A single shaped line travels only when it actually exceeds its clip.
@@ -3376,15 +3394,16 @@ impl RadioApp {
                         )
                     }),
             )
-            .child(self.icon_button(
-                if self.playback.state == PlaybackState::Playing {
+            .child(self.icon_button_state(
+                if self.playback_matches_current() && self.playback.state == PlaybackState::Playing {
                     "pause"
                 } else {
                     "play"
                 },
-                "Play / pause",
+                if loading { "Connecting…" } else { "Play / pause" },
                 Action::Toggle,
                 false,
+                !loading,
                 cx,
             ))
             .child(self.icon_button("next", "Next", Action::Next, false, cx))

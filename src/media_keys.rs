@@ -3,6 +3,7 @@
 //! the current track there. Everything runs on the GPUI thread except the
 //! button callback, which only forwards a DesktopEvent through the channel.
 use crate::desktop::DesktopEvent;
+use crate::player::PlaybackRequest;
 use std::sync::mpsc::Sender;
 use windows::{
     Foundation::TypedEventHandler,
@@ -20,6 +21,21 @@ pub enum Playback {
     Stopped,
     Paused,
     Playing,
+    Loading,
+}
+
+fn transport_event(button: SystemMediaTransportControlsButton) -> Option<DesktopEvent> {
+    match button {
+        SystemMediaTransportControlsButton::Play => {
+            Some(DesktopEvent::Playback(PlaybackRequest::Play))
+        }
+        SystemMediaTransportControlsButton::Pause => {
+            Some(DesktopEvent::Playback(PlaybackRequest::Pause))
+        }
+        SystemMediaTransportControlsButton::Next => Some(DesktopEvent::Next),
+        SystemMediaTransportControlsButton::Previous => Some(DesktopEvent::Previous),
+        _ => None,
+    }
 }
 
 pub struct MediaKeys {
@@ -47,19 +63,7 @@ impl MediaKeys {
         >::new(move |_, arguments| {
             // Windows calls this on its own thread. The UI drains the channel
             // on its next tick, exactly like tray menu commands.
-            let button = arguments.ok()?.Button()?;
-            let event = if button == SystemMediaTransportControlsButton::Play
-                || button == SystemMediaTransportControlsButton::Pause
-            {
-                Some(DesktopEvent::TogglePlayback)
-            } else if button == SystemMediaTransportControlsButton::Next {
-                Some(DesktopEvent::Next)
-            } else if button == SystemMediaTransportControlsButton::Previous {
-                Some(DesktopEvent::Previous)
-            } else {
-                None
-            };
-            if let Some(event) = event {
+            if let Some(event) = transport_event(arguments.ok()?.Button()?) {
                 let _ = events.send(event);
             }
             Ok(())
@@ -108,6 +112,7 @@ impl MediaKeys {
             Playback::Stopped => MediaPlaybackStatus::Stopped,
             Playback::Paused => MediaPlaybackStatus::Paused,
             Playback::Playing => MediaPlaybackStatus::Playing,
+            Playback::Loading => MediaPlaybackStatus::Changing,
         })?;
         self.shown = Some((title.to_owned(), artist.to_owned(), playback));
         Ok(())
@@ -119,5 +124,22 @@ impl Drop for MediaKeys {
         // The handler owns a channel sender; release it with the controls.
         let _ = self.controls.RemoveButtonPressed(self.token);
         let _ = self.controls.SetIsEnabled(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_play_and_pause_request_distinct_states() {
+        assert!(matches!(
+            transport_event(SystemMediaTransportControlsButton::Play),
+            Some(DesktopEvent::Playback(PlaybackRequest::Play))
+        ));
+        assert!(matches!(
+            transport_event(SystemMediaTransportControlsButton::Pause),
+            Some(DesktopEvent::Playback(PlaybackRequest::Pause))
+        ));
     }
 }
